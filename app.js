@@ -37,13 +37,13 @@
   let storageOk = true;
   function save() {
     S.savedAt = new Date().toISOString();
-    try { localStorage.setItem(KEY, JSON.stringify(S)); storageOk = true; }
-    catch (e) { storageOk = false; if (cloud.mode !== "cloud") toast("이 브라우저에서는 저장할 수 없습니다. 백업 파일로 내려받아 두세요."); }
+    try { localStorage.setItem(KEY, JSON.stringify(S)); localStorage.setItem(VERS_KEY, JSON.stringify(vers)); storageOk = true; }
+    catch (e) { storageOk = false; if (cloud.mode === "local") toast("이 브라우저에서는 저장할 수 없습니다. 백업 파일로 내려받아 두세요."); }
   }
 
   // ---------- Supabase 공유 저장소 ----------
   // mode: "checking" | "cloud"(공유) | "local"(브라우저 저장) | "error"(연결 실패, 브라우저에 임시 저장)
-  const CODE_KEY = KEY + "-code", ME_KEY = KEY + "-me";
+  const CODE_KEY = KEY + "-code", ME_KEY = KEY + "-me", QUEUE_KEY = KEY + "-pending", VERS_KEY = KEY + "-versions";
   const cloud = { mode: "checking", code: "", lastSync: null };
   try { cloud.code = localStorage.getItem(CODE_KEY) || ""; } catch (e) { /* noop */ }
   try { const me = localStorage.getItem(ME_KEY); if (me != null) S.settings.me = me; } catch (e) { /* noop */ }
@@ -56,8 +56,13 @@
     return rows;
   }
   async function api(method, opts) {
+    // 응답이 없는 연결 때문에 뒤의 전송이 계속 막히지 않도록 30초에서 끊습니다.
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 30000);
+    try { return await request(method, opts, ac.signal); } finally { clearTimeout(timer); }
+  }
+  async function request(method, opts, signal) {
     const r = await fetch("/api/records" + ((opts && opts.query) || ""), {
-      method, cache: "no-store",
+      method, signal, cache: "no-store",
       headers: Object.assign({ "x-app-code": cloud.code }, opts && opts.body ? { "Content-Type": "application/json" } : {}),
       body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
     });
@@ -67,7 +72,9 @@
   function applyRows(rows) {
     const me = S.settings.me;
     const next = { groups: S.groups, prep: [], evid: [], qa: [], nc: [], settings: { auditDate: "", cb: "", me: "", scope: "" }, savedAt: "" };
+    vers = {};
     rows.forEach((row) => {
+      vers[row.kind + ":" + row.id] = row.updated_at;
       if (row.kind === "settings") Object.assign(next.settings, row.data);
       else if (next[row.kind]) next[row.kind].push(Object.assign({}, row.data, { id: Number(row.id) }));
       if (row.updated_at && row.updated_at > next.savedAt) next.savedAt = row.updated_at;
@@ -76,46 +83,186 @@
     next.settings.me = me;
     S = next;
   }
-  async function pull(first) {
+
+  // ---------- 미전송 보관함 ----------
+  // 수정·삭제는 먼저 보관함(localStorage)에 넣고, 서버가 받았다고 답한 뒤에만 뺍니다.
+  // 항목: { kind, id, op: "upsert"|"delete", data, base, orig, sent, conflict, t }
+  //   base = 고치기 전에 본 서버 버전(updated_at, 새 항목은 null), orig = 고치기 전 내용, sent = 마지막으로 보낸 내용
+  //   conflict = { data, version } 그사이 다른 사람이 바꾼 서버 내용. 사용자가 고를 때까지 보내지 않습니다.
+  let Q = {}, queueOk = true, vers = {}, seq = 0;
+  const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
+  // jsonb 는 키 순서를 바꾸므로 순서와 관계없이 비교합니다.
+  const canon = (v) => JSON.stringify(v, (k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, n) => { o[n] = x[n]; return o; }, {}) : x));
+  const same = (a, b) => a != null && b != null && canon(a) === canon(b);
+  const stampId = () => Date.now() + "-" + ++seq + "-" + Math.random().toString(36).slice(2);
+  const pendingKeys = () => Object.keys(Q);
+  // 한 번이라도 공유 저장소와 연결된 브라우저는 서버 설정이 잠시 빠져도 수정 내용을 보관합니다.
+  const tracked = () => cloud.mode !== "local" || Object.keys(vers).length > 0;
+  function loadQueue() {
+    if (!queueOk) return; // 저장이 막힌 브라우저에서는 메모리에 있는 것이 최신입니다.
+    try { Q = JSON.parse(localStorage.getItem(QUEUE_KEY) || "{}") || {}; } catch (e) { /* 메모리 값 유지 */ }
+  }
+  // 같은 브라우저의 다른 탭이 넣은 항목을 지우지 않도록 매번 다시 읽고 고칩니다.
+  function mutate(fn) {
+    loadQueue(); fn(Q);
+    try { localStorage.setItem(QUEUE_KEY, JSON.stringify(Q)); queueOk = true; } catch (e) { queueOk = false; }
+  }
+  function put(q, kind, id, op, data, base, orig) {
+    const k = kind + ":" + id, old = q[k];
+    if (!old && op === "upsert" && base != null && same(data, orig)) return; // 바뀐 것이 없음
+    if (old && op === "delete" && old.op === "upsert" && old.base == null && !old.sent && !old.conflict) { delete q[k]; return; } // 보낸 적 없는 새 항목
+    q[k] = old ? Object.assign({}, old, { op, data: clone(data), t: stampId() })
+      : { kind, id, op, data: clone(data), base: base == null ? null : base, orig: clone(orig), t: stampId() };
+  }
+  // 보관 중인 내용을 화면 데이터에 다시 얹습니다.
+  function overlay() {
+    pendingKeys().forEach((k) => {
+      const e = Q[k];
+      const show = e.op === "upsert" ? e.data : e.conflict && e.conflict.data;
+      if (e.kind === "settings") Object.assign(S.settings, e.data);
+      else setRecord(e.kind, e.id, show);
+    });
+  }
+  function setRecord(kind, id, data) {
+    const i = S[kind].findIndex((r) => r.id === id);
+    if (!data) { if (i >= 0) S[kind].splice(i, 1); return; }
+    const rec = Object.assign({}, clone(data), { id });
+    if (i >= 0) S[kind][i] = rec; else S[kind].push(rec);
+  }
+  // 서버에서 막 읽은 내용과 보관함을 맞춰 보고, 이미 반영된 것은 빼고 겹친 것은 충돌로 표시합니다.
+  function reconcile(rows) {
+    const server = {};
+    rows.forEach((r) => { server[r.kind + ":" + r.id] = r; });
+    mutate((q) => Object.keys(q).forEach((k) => {
+      const e = q[k], row = server[k];
+      if (!row) {
+        if (e.op === "delete") delete q[k];
+        else if (e.base == null) delete e.conflict;
+        else e.conflict = { data: null, version: null };
+      } else if (e.op === "upsert" && same(row.data, e.data)) delete q[k];
+      else if (row.updated_at === e.base) delete e.conflict;
+      // 응답만 못 받은 내 저장이거나, 서버 내용이 내가 고치기 전에 본 것과 같으면 충돌이 아닙니다.
+      else if (same(row.data, e.sent) || same(row.data, e.orig)) { e.base = row.updated_at; delete e.conflict; }
+      else e.conflict = { data: row.data, version: row.updated_at };
+    }));
+    overlay();
+  }
+
+  // 읽기와 쓰기가 엇갈려 옛 내용이 화면에 돌아오지 않도록 서버 요청은 한 줄로 세웁니다.
+  let chain = Promise.resolve();
+  const serial = (fn) => { const p = chain.then(fn); chain = p.catch((e) => console.error(e)); return p; };
+
+  async function pull() {
+    const first = cloud.mode === "checking";
     let res;
     try { res = await api("GET"); } catch (e) { res = { status: 0 }; }
-    if (res.status === 200) {
-      if (!res.j.rows.length) {
-        // 처음 연결: 지금 이 브라우저의 데이터(없으면 기본 항목)를 공유 저장소에 올립니다.
-        await push(allRows(), true);
-        toast("공유 저장소를 만들고 현재 데이터를 올렸습니다.");
-      } else applyRows(res.j.rows);
+    if (res.status === 200 && res.j && !res.j.rows.length) {
+      // 처음 연결: 지금 이 브라우저의 데이터(없으면 기본 항목)를 공유 저장소에 올립니다.
+      // 동시에 처음 연결한 사람이 있으면 먼저 올라간 내용을 지우지 않습니다.
+      try {
+        const up = await api("POST", { body: { rows: allRows(), init: true } });
+        if (up.status !== 200) throw new Error(up.status);
+        res = await api("GET");
+        if (res.status === 200) toast("공유 저장소를 만들고 현재 데이터를 올렸습니다.");
+      } catch (e) { res = { status: 0 }; }
+    }
+    if (res.status === 200 && res.j) {
+      applyRows(res.j.rows); reconcile(res.j.rows);
       cloud.mode = "cloud"; cloud.lastSync = new Date(); save(); return true;
     }
     if (res.status === 401) {
       const c = window.prompt(cloud.code ? "접속 코드가 맞지 않습니다. 다시 입력하세요." : "공유 데이터에 접속하려면 접속 코드를 입력하세요.");
-      if (c) { cloud.code = c.trim(); try { localStorage.setItem(CODE_KEY, cloud.code); } catch (e) { /* noop */ } return pull(first); }
+      if (c) { cloud.code = c.trim(); try { localStorage.setItem(CODE_KEY, cloud.code); } catch (e) { /* noop */ } return pull(); }
       cloud.mode = "error"; return false;
     }
-    // 404(서버 함수 없음, 로컬 실행) · 503(Supabase 미설정) → 브라우저 저장 모드
-    if (first) cloud.mode = res.status === 404 || res.status === 503 ? "local" : "error";
-    else if (cloud.mode === "cloud") cloud.mode = "error";
+    // 404(서버 함수 없음, 로컬 실행) · 503 not_configured(Supabase 미설정) → 브라우저 저장 모드. 그 밖의 503은 일시 장애입니다.
+    const local = res.status === 404 || (res.status === 503 && res.j && res.j.error === "not_configured");
+    if (first && local) {
+      cloud.mode = "local";
+      if (!tracked()) mutate((q) => Object.keys(q).forEach((k) => delete q[k])); // 공유한 적이 없으면 보낼 곳도 없습니다.
+    } else cloud.mode = "error";
     return false;
   }
-  async function push(rows, replace) {
-    if (cloud.mode !== "cloud" && !replace) return;
-    try {
-      const res = await api("POST", { body: { rows, replace: !!replace } });
-      if (res.status !== 200) throw new Error(res.status);
-      cloud.lastSync = new Date(); if (cloud.mode === "error") cloud.mode = "cloud";
-    } catch (e) { cloud.mode = "error"; toast("공유 저장소에 저장하지 못했습니다. 잠시 후 다시 시도하세요."); }
-    renderSide();
+
+  // 보관함을 서버로 보냅니다. "ok" | "conflict"(다시 읽어야 함) | "error"
+  async function flush() {
+    const tried = new Set();
+    let conflict = false;
+    loadQueue();
+    for (;;) {
+      const batch = pendingKeys().map((k) => Q[k]).filter((e) => !e.conflict && !tried.has(e.t)).slice(0, 20).map(clone);
+      if (!batch.length) { save(); return conflict ? "conflict" : "ok"; }
+      batch.forEach((e) => tried.add(e.t));
+      const ups = batch.filter((e) => e.op === "upsert");
+      mutate((q) => ups.forEach((e) => { const cur = q[e.kind + ":" + e.id]; if (cur) cur.sent = e.data; }));
+      try {
+        if (ups.length) {
+          const res = await api("POST", { body: { rows: ups.map((e) => ({ kind: e.kind, id: e.id, data: e.data, base: e.base })) } });
+          if (res.status !== 200) throw new Error(res.status);
+          ups.forEach((e, i) => { const r = res.j.results[i]; if (r.ok) sent(e, r.version); else conflict = true; });
+        }
+        for (const e of batch.filter((x) => x.op === "delete")) {
+          if (e.base == null) { conflict = true; continue; } // 서버 버전을 아직 모르므로 먼저 읽습니다.
+          const res = await api("DELETE", { query: "?kind=" + e.kind + "&id=" + e.id + "&base=" + encodeURIComponent(e.base) });
+          if (res.status === 200) sent(e, null);
+          else if (res.status === 409) conflict = true;
+          else throw new Error(res.status);
+        }
+        cloud.lastSync = new Date();
+      } catch (e) { cloud.mode = "error"; save(); return "error"; }
+    }
   }
-  async function removeRemote(kind, id) {
-    if (cloud.mode !== "cloud") return;
-    try {
-      const res = await api("DELETE", { query: "?kind=" + kind + "&id=" + id });
-      if (res.status !== 200) throw new Error(res.status);
-      cloud.lastSync = new Date();
-    } catch (e) { cloud.mode = "error"; toast("공유 저장소에서 삭제하지 못했습니다."); }
-    renderSide();
+  function sent(e, version) {
+    const k = e.kind + ":" + e.id;
+    if (version) vers[k] = version; else delete vers[k];
+    mutate((q) => {
+      const cur = q[k];
+      if (!cur) return;
+      if (cur.t === e.t) delete q[k];
+      else cur.base = version; // 보내는 동안 또 고친 경우: 방금 저장한 버전 위에 이어서 보냅니다.
+    });
+    if (ui.form && ui.form.k === k) ui.form.base = version;
   }
-  const isEditing = () => ui.mode === "new" || !!(document.activeElement && document.activeElement.closest && document.activeElement.closest(".detail,.set"));
+  function sync(wantPull) {
+    return serial(async () => {
+      if (cloud.mode === "local") return false;
+      for (let i = 0, read = wantPull || cloud.mode !== "cloud"; i < 3; i++, read = true) {
+        if (read && !(await pull())) return false;
+        const r = await flush();
+        if (r !== "conflict") return r === "ok";
+      }
+      return true;
+    });
+  }
+  const refresh = () => sync(true).then(() => { if (!isEditing()) render(); else renderSide(); });
+
+  // 저장·삭제 뒤에 부릅니다. 서버가 받았을 때만 완료 문구를 띄웁니다.
+  const heldMsg = () => (queueOk ? "아직 전송되지 않았습니다. 이 브라우저에 보관했다가 연결되면 자동으로 보냅니다." : "아직 전송되지 않았고 이 브라우저에 보관할 수도 없습니다. 전송될 때까지 창을 닫지 마세요.");
+  async function commit(k, okMsg) {
+    if (cloud.mode === "local") return toast(okMsg);
+    if (cloud.mode !== "cloud") toast(heldMsg());
+    await sync(false);
+    const e = cloud.mode === "local" ? null : Q[k];
+    toast(!e ? okMsg : e.conflict ? "다른 사람이 먼저 바꾼 항목이라 저장하지 않았습니다. 충돌 내용을 확인하세요." : heldMsg());
+    if (!isEditing()) render(); else renderSide();
+  }
+  // 충돌에서 내 내용을 고른 경우: 화면에 보여 준 상대 버전 위에만 저장합니다(그 뒤 또 바뀌었으면 다시 충돌).
+  function acceptBase(k, seen) {
+    mutate((q) => { const e = q[k]; if (e && e.conflict) { e.base = seen.version; e.orig = seen.data; e.t = stampId(); delete e.sent; delete e.conflict; } });
+  }
+  function takeTheirs(k) {
+    const e = Q[k];
+    if (!e || !e.conflict) return;
+    const c = e.conflict;
+    mutate((q) => { delete q[k]; });
+    if (e.kind === "settings") Object.assign(S.settings, c.data || {});
+    else setRecord(e.kind, e.id, c.data);
+    if (c.version) vers[k] = c.version; else delete vers[k];
+    save(); toast("다른 사람이 저장한 내용으로 바꿨습니다."); render();
+  }
+  try { vers = JSON.parse(localStorage.getItem(VERS_KEY) || "{}") || {}; } catch (e) { /* noop */ }
+  loadQueue(); overlay();
+  const isEditing = () => ui.mode === "new" || ui.dirty || !!(document.activeElement && document.activeElement.closest && document.activeElement.closest(".detail,.set"));
 
   // ---------- 공통 ----------
   const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -131,7 +278,7 @@
   const tag = (g) => `<span class="tag t-${GRADE[g] || "teal"}">${esc(g)}</span>`;
   const grpOf = (c) => (c && c !== "-" ? String(c).split(".")[0] : "-");
   // 공유 모드에서는 여러 사람이 동시에 등록해도 겹치지 않도록 시각 기반 번호를 씁니다.
-  const nextId = (arr) => (cloud.mode === "cloud" ? Date.now() * 100 + Math.floor(Math.random() * 100) : arr.reduce((m, r) => Math.max(m, r.id), 0) + 1);
+  const nextId = (arr) => (tracked() ? Date.now() * 100 + Math.floor(Math.random() * 100) : arr.reduce((m, r) => Math.max(m, r.id), 0) + 1);
   let toastT;
   function toast(msg) {
     const t = document.getElementById("toast");
@@ -268,7 +415,7 @@
   };
 
   // ---------- 상태 ----------
-  const ui = { screen: "home", sel: {}, mode: "", filt: {}, homeMine: false };
+  const ui = { screen: "home", sel: {}, mode: "", filt: {}, homeMine: false, form: null, dirty: false };
   NAV.forEach(([k]) => { ui.filt[k] = {}; });
 
   function go(screen, opts) {
@@ -294,10 +441,41 @@
     const SYNC = { checking: ["연결 확인 중…", "#9FB3D1"], cloud: ["● 공유 저장소 연결됨", "#4ADE80"], local: ["● 이 브라우저에만 저장", "#FBBF24"], error: ["● 공유 저장소 연결 끊김", "#F87171"] }[cloud.mode];
     document.getElementById("aud").innerHTML = `<div class="a1">심사 예정일</div><div class="a2">${dday}</div><div class="a3">${esc(line)}</div>` +
       `<div class="a3" style="margin-top:8px;color:${SYNC[1]}" title="${cloud.lastSync ? "마지막 동기화 " + cloud.lastSync.toLocaleTimeString("ko-KR") : ""}">${SYNC[0]}</div>`;
+    renderSync();
+  }
+
+  // 화면 맨 위의 미전송·충돌 안내
+  function renderSync() {
+    const bar = document.getElementById("syncbar");
+    if (!bar) return;
+    const all = cloud.mode === "local" ? [] : pendingKeys().map((k) => Q[k]);
+    const bad = all.filter((e) => e.conflict), wait = all.filter((e) => !e.conflict), dels = wait.filter((e) => e.op === "delete").length;
+    const name = (e) => { const d = e.data || e.orig || {}; return e.kind === "settings" ? "심사 정보 설정" : d.title || d.doc || d.question || d.description || "항목"; };
+    bar.innerHTML = (wait.length ? `<div class="alert"><b>미전송 ${wait.length}건</b>${dels ? ` (삭제 ${dels}건 포함)` : ""} ${cloud.mode === "cloud" ? "공유 저장소로 보내는 중입니다." : esc(heldMsg())}</div>` : "") +
+      (bad.length ? `<div class="alert bad"><b>충돌 ${bad.length}건</b> 다른 사람이 먼저 바꾼 항목입니다. 눌러서 어느 내용을 쓸지 고르세요.<div class="toolbar">` +
+        bad.map((e) => `<button class="btn sm" ${e.kind === "settings" ? 'data-go="brief"' : `data-open="${e.kind}:${e.id}"`}>${esc(name(e).slice(0, 40))}</button>`).join("") + `</div></div>` : "");
+  }
+  const syncMark = (k) => { const e = cloud.mode === "local" ? null : Q[k]; return !e ? "" : e.conflict ? '<span class="pill p-red">충돌</span>' : '<span class="pill p-amber">미전송</span>'; };
+  // 편집 화면을 그릴 때 본 버전을 기억해 두고, 저장할 때 그 버전과 비교합니다.
+  function openForm(k, data) {
+    const e = Q[k];
+    ui.form = { k, base: e ? e.base : vers[k] || null, data: clone(data), conflict: cloud.mode !== "local" && e && e.conflict ? clone(e.conflict) : null };
+  }
+  function conflictBox(k, fields) {
+    const e = Q[k], c = ui.form && ui.form.conflict;
+    if (!e || !c) return "";
+    const show = (v) => (v === true ? "예" : v === false ? "아니오" : v == null || v === "" ? "(비어 있음)" : v);
+    const table = (a, b, ha, hb) => { const diff = fields.filter((f) => show(a[f.k]) !== show(b[f.k]));
+      return `<table class="cmp"><tr><th></th><th>${ha}</th><th>${hb}</th></tr>${diff.map((f) => `<tr><th>${f.label}</th><td>${esc(show(a[f.k]))}</td><td>${esc(show(b[f.k]))}</td></tr>`).join("")}</table>`; };
+    const [msg, body, mine, theirs] = e.op === "delete"
+      ? ["삭제하려던 항목을 그사이 다른 사람이 수정했습니다.", table(e.orig || {}, c.data, "삭제할 때 본 내용", "다른 사람 내용"), "그래도 삭제", "삭제하지 않고 두기"]
+      : c.data ? ["다른 사람이 먼저 이 항목을 바꿨습니다. 내 내용은 아직 저장되지 않았습니다.", table(e.data, c.data, "내 내용", "다른 사람 내용"), "내 내용으로 저장", "다른 사람 내용 쓰기"]
+        : ["다른 사람이 이 항목을 삭제했습니다. 내 수정은 아직 저장되지 않았습니다.", "", "내 내용으로 다시 등록", "삭제된 대로 두기"];
+    return `<div class="alert bad"><b>충돌</b> ${msg}${body}<div class="toolbar"><button class="btn sm" data-act="mineWins">${mine}</button><button class="btn sm" data-act="theirsWins">${theirs}</button></div></div>`;
   }
 
   function header(title, sub, right) {
-    return `<div class="top"><div><div class="h1">${title}</div><div class="h2">${sub}</div></div><div>${right || ""}</div></div>`;
+    return `<div id="syncbar"></div>` + `<div class="top"><div><div class="h1">${title}</div><div class="h2">${sub}</div></div><div>${right || ""}</div></div>`;
   }
 
   function renderHome() {
@@ -367,14 +545,15 @@
       return `<option value="${esc(val)}" ${(f[fl.k] || "") === val ? "selected" : ""}>${esc(lab)}</option>`;
     }).join("")}</select>`;
 
-    const listH = rows.length ? rows.map((x) => `<div class="row ${!isNew && r && x.id === r.id ? "sel" : ""}" data-sel="${x.id}">${cfg.row(x)}</div>`).join("")
+    const listH = rows.length ? rows.map((x) => `<div class="row ${!isNew && r && x.id === r.id ? "sel" : ""}" data-sel="${x.id}">${cfg.row(x)}${syncMark(key + ":" + x.id)}</div>`).join("")
       : `<div class="empty">조건에 맞는 항목이 없습니다.</div>`;
 
     let detail;
     if (!r) detail = `<div class="empty">왼쪽에서 항목을 고르거나 새로 등록하세요.</div>`;
     else {
       const w = cfg.warn ? cfg.warn(r) : "";
-      detail = `<div class="dh">${isNew ? "새 " + cfg.newLabel + " 등록" : cfg.head(r)}</div>` +
+      if (!isNew) openForm(key + ":" + r.id, r);
+      detail = `<div class="dh">${isNew ? "새 " + cfg.newLabel + " 등록" : cfg.head(r)}</div>` + (isNew ? "" : conflictBox(key + ":" + r.id, cfg.layout.flat())) +
         cfg.layout.map((row) => row.length === 2
           ? `<div class="f2"><label for="f_${row[0].k}">${row[0].label}</label>${field(row[0], r)}<label for="f_${row[1].k}" style="padding-left:6px">${row[1].label}</label>${field(row[1], r)}</div>` +
             (w && row.some((x) => x.k === "revised") ? `<div class="warn">${w}</div>` : "")
@@ -389,7 +568,7 @@
       `<div class="card detail">${detail}</div></div>`;
   }
 
-  function saveDetail(key) {
+  function saveDetail(key, overConflict) {
     const cfg = LISTS[key];
     const data = {};
     cfg.layout.flat().forEach((fd) => {
@@ -400,31 +579,49 @@
     const main = { prep: "title", evid: "doc", qa: "question", nc: "description" }[key];
     if (!data[main]) { toast("내용을 입력하세요."); return; }
     if ("clause" in data) data.grp = grpOf(data.clause);
+    let rec, msg, form = null;
     if (ui.mode === "new") {
-      const rec = Object.assign(cfg.blank(), data, { id: nextId(S[key]) });
+      rec = Object.assign(cfg.blank(), data, { id: nextId(S[key]) });
       if (key !== "nc") rec.grp = grpOf(rec.clause);
-      S[key].push(rec);
-      ui.sel[key] = rec.id; ui.mode = "";
-      push([{ kind: key, id: rec.id, data: rec }]);
-      toast("등록했습니다.");
+      ui.sel[key] = rec.id; ui.mode = ""; msg = "등록했습니다.";
     } else {
-      const rec = S[key].find((x) => x.id === ui.sel[key]);
-      if (!rec) return;
-      Object.assign(rec, data);
-      push([{ kind: key, id: rec.id, data: rec }]);
-      toast("저장했습니다.");
+      form = ui.form;
+      if (!form) return;
+      rec = Object.assign({}, form.data, data); msg = "저장했습니다.";
     }
-    save(); render();
+    const k = key + ":" + rec.id;
+    if (overConflict && form && form.conflict) acceptBase(k, form.conflict);
+    setRecord(key, rec.id, rec);
+    if (tracked()) mutate((q) => put(q, key, rec.id, "upsert", rec, form && form.base, form && form.data));
+    save(); render(); commit(k, msg);
+  }
+  function removeDetail(key) {
+    const form = ui.form, id = ui.sel[key], k = key + ":" + id;
+    if (!form || form.k !== k) return;
+    setRecord(key, id, null); ui.sel[key] = null;
+    if (tracked()) mutate((q) => put(q, key, id, "delete", null, form.base, form.data));
+    save(); render(); commit(k, "삭제했습니다.");
+  }
+  function saveSettings(overConflict) {
+    const form = ui.form, next = Object.assign({}, form.data);
+    ["auditDate", "cb", "scope"].forEach((k) => { next[k] = document.getElementById("s_" + k).value.trim(); });
+    S.settings.me = document.getElementById("s_me").value.trim();
+    try { localStorage.setItem(ME_KEY, S.settings.me); } catch (e) { /* noop */ }
+    if (overConflict && form.conflict) acceptBase(form.k, form.conflict);
+    Object.assign(S.settings, next);
+    if (tracked()) mutate((q) => put(q, "settings", 0, "upsert", next, form.base, form.data));
+    save(); render(); commit(form.k, "설정을 저장했습니다.");
   }
 
   function renderBrief() {
     const s = stats(), st = S.settings;
+    openForm("settings:0", sharedSettings());
     const left = S.prep.filter((r) => r.freq && r.status !== "완료" && r.status !== "해당없음").map((r) => ({ k: "준비항목", key: "prep", r, c: r.clause, t: r.title }))
       .concat(S.evid.filter((r) => r.status !== "보유").map((r) => ({ k: "증빙", key: "evid", r, c: r.clause, t: r.doc })));
     const open = S.nc.filter((r) => r.status !== "검증완료");
     $main.innerHTML = header("심사 당일 요약", "심사 직전 마지막 점검 · 아래 설정은 모든 화면의 D-day와 내 할 일에 쓰입니다") +
       `<div class="split" style="grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr)"><div class="card set">` +
-      `<div class="pt">심사 정보 설정</div>` +
+      `<div class="pt">심사 정보 설정</div>` + conflictBox("settings:0", [{ k: "auditDate", label: "심사일" }, { k: "cb", label: "인증기관" }, { k: "scope", label: "적용범위" }]) +
       `<div class="f"><label>심사일</label><input id="s_auditDate" type="date" value="${esc(st.auditDate)}"></div>` +
       `<div class="f"><label>인증기관</label><input id="s_cb" value="${esc(st.cb)}" placeholder="예: KSA"></div>` +
       `<div class="f"><label>내 이름</label><input id="s_me" value="${esc(st.me)}" placeholder="담당 칸에 쓰는 이름"></div>` +
@@ -432,9 +629,9 @@
       `<div class="f"><span></span><div><button class="btn pri" data-act="settings">설정 저장</button></div></div>` +
       `<div class="pt" style="margin-top:18px">준비 상태 한눈에</div><div class="mini">준비항목 ${s.prepPct}%<br>증빙 확보 ${s.evidPct}%<br>예상질문 ${s.qaPct}%<br>미종결 부적합 ${s.ncOpen}건<br><span style="color:var(--blue)">개선기회 미완료 ${s.ofiOpen}건</span></div>` +
       `<div class="pt" style="margin-top:18px">데이터 백업</div>` +
-      `<div class="toolbar"><button class="btn sm" data-act="export">백업 파일 내려받기</button><button class="btn sm" data-act="import">백업 파일 불러오기</button>${cloud.mode === "cloud" ? "" : `<button class="btn sm del" data-act="reset">처음 상태로 초기화</button>`}</div>` +
+      `<div class="toolbar"><button class="btn sm" data-act="export">백업 파일 내려받기</button><button class="btn sm" data-act="import">백업 파일 불러오기</button>${cloud.mode !== "local" ? "" : `<button class="btn sm del" data-act="reset">처음 상태로 초기화</button>`}</div>` +
       `<input type="file" id="importFile" accept="application/json,.json" hidden>` +
-      (cloud.mode === "cloud"
+      (cloud.mode !== "local"
         ? `<div class="note">※ 입력한 내용은 공유 저장소(Supabase)에 저장되어 접속한 모든 사람이 같은 데이터를 봅니다. "내 이름"만 이 브라우저에 따로 저장됩니다. 백업 불러오기는 모든 사람의 데이터를 바꿉니다. 공유 모드에서는 실수로 전체 데이터가 지워지지 않도록 '초기화'를 막아 두었습니다.</div>`
         : `<div class="note">※ 입력한 내용은 지금 쓰는 브라우저에만 저장되며 서버로 보내지 않습니다. 다른 PC나 다른 사람과 이어서 쓰려면 백업 파일을 내려받아 전달하고 불러오세요.${storageOk ? "" : " <b style='color:var(--red)'>현재 이 브라우저는 저장이 막혀 있습니다.</b>"}</div>`) +
       `</div><div style="display:grid;gap:16px">` +
@@ -446,10 +643,12 @@
   }
 
   function render() {
+    ui.form = null; ui.dirty = false;
     renderSide();
     if (ui.screen === "home") renderHome();
     else if (ui.screen === "brief") renderBrief();
     else renderList(ui.screen);
+    renderSync();
   }
 
   // ---------- 백업 ----------
@@ -461,16 +660,47 @@
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
+  // 불러오기로 달라진 항목을 보관함에 넣습니다. 바로 교체하지 못하면 재연결 때 항목별로 충돌을 확인하며 보냅니다.
+  function queueImport(before) {
+    const key = (r) => r.kind + ":" + r.id, old = {}, now = {};
+    before.forEach((r) => { old[key(r)] = r.data; });
+    mutate((q) => {
+      allRows().forEach((r) => { const k = key(r); now[k] = true; if (q[k] || !same(old[k], r.data)) put(q, r.kind, r.id, "upsert", r.data, vers[k], old[k]); });
+      new Set(Object.keys(vers).concat(Object.keys(q))).forEach((k) => {
+        if (now[k]) return;
+        const [kind, id] = k.split(":");
+        put(q, kind, Number(id), "delete", null, vers[k], old[k]);
+      });
+    });
+  }
+  async function sendImport() {
+    const rows = allRows(), marks = new Set(pendingKeys().map((k) => Q[k].t));
+    if (cloud.mode === "cloud") {
+      await serial(async () => {
+        try {
+          const res = await api("POST", { body: { rows, replace: true } });
+          if (res.status !== 200) throw new Error(res.status);
+          mutate((q) => Object.keys(q).forEach((k) => { if (marks.has(q[k].t)) delete q[k]; }));
+        } catch (e) { cloud.mode = "error"; }
+      });
+    } else toast(heldMsg());
+    const ok = await sync(true);
+    const bad = pendingKeys().some((k) => Q[k].conflict);
+    toast(bad ? "불러온 내용 중 다른 사람이 먼저 바꾼 항목이 있습니다. 충돌 내용을 확인하세요." : ok || cloud.mode === "local" ? "불러왔습니다." : heldMsg());
+    if (!isEditing()) render(); else renderSide();
+  }
   function importJSON(file) {
     const fr = new FileReader();
     fr.onload = () => {
       try {
         const s = JSON.parse(fr.result);
         if (!s.prep || !s.evid || !s.qa || !s.nc) throw new Error("bad");
-        if (!confirm(cloud.mode === "cloud" ? "공유 저장소의 데이터를 백업 파일 내용으로 바꿉니다. 모든 사람에게 적용됩니다. 계속할까요?" : "지금 화면의 데이터를 백업 파일 내용으로 바꿉니다. 계속할까요?")) return;
-        const me = S.settings.me;
+        if (!confirm(cloud.mode !== "local" ? "공유 저장소의 데이터를 백업 파일 내용으로 바꿉니다. 모든 사람에게 적용됩니다. 계속할까요?" : "지금 화면의 데이터를 백업 파일 내용으로 바꿉니다. 계속할까요?")) return;
+        const me = S.settings.me, before = allRows();
         S = Object.assign(fresh(), s); S.settings = Object.assign(fresh().settings, s.settings || {}, { me });
-        save(); if (cloud.mode === "cloud") push(allRows(), true); toast("불러왔습니다."); render();
+        if (tracked()) queueImport(before);
+        save(); render();
+        if (cloud.mode === "local") toast("불러왔습니다."); else sendImport();
       } catch (e) { toast("이 프로그램의 백업 파일이 아닙니다."); }
     };
     fr.readAsText(file, "utf-8");
@@ -490,21 +720,24 @@
     else if (a === "save") saveDetail(key);
     else if (a === "revert") { ui.mode = ""; render(); }
     else if (a === "del") {
-      const rec = S[key].find((x) => x.id === ui.sel[key]);
-      if (rec && confirm("이 항목을 삭제할까요?")) { S[key] = S[key].filter((x) => x !== rec); ui.sel[key] = null; save(); removeRemote(key, rec.id); toast("삭제했습니다."); render(); }
+      if (ui.form && confirm("이 항목을 삭제할까요?")) removeDetail(key);
     }
-    else if (a === "settings") {
-      ["auditDate", "cb", "me", "scope"].forEach((k) => { S.settings[k] = document.getElementById("s_" + k).value.trim(); });
-      try { localStorage.setItem(ME_KEY, S.settings.me); } catch (e2) { /* noop */ }
-      save(); push([{ kind: "settings", id: 0, data: sharedSettings() }]); toast("설정을 저장했습니다."); render();
+    else if (a === "settings") saveSettings();
+    else if (a === "mineWins") {
+      const f = ui.form, e = f && Q[f.k];
+      if (!e || !f.conflict) return render();
+      if (e.op === "delete") { acceptBase(f.k, f.conflict); overlay(); ui.sel[key] = null; save(); render(); commit(f.k, "삭제했습니다."); }
+      else if (key === "brief") saveSettings(true);
+      else saveDetail(key, true);
     }
+    else if (a === "theirsWins") { if (ui.form) takeTheirs(ui.form.k); }
     else if (a === "export") exportJSON();
     else if (a === "import") document.getElementById("importFile").click();
     else if (a === "reset") {
-      if (cloud.mode === "cloud") { toast("공유 모드에서는 초기화할 수 없습니다. 필요하면 백업 파일 불러오기를 쓰세요."); return; }
+      if (cloud.mode !== "local") { toast("공유 모드에서는 초기화할 수 없습니다. 필요하면 백업 파일 불러오기를 쓰세요."); return; }
       if (confirm("입력한 내용을 모두 지우고 처음 상태로 돌아갑니다. 먼저 백업 파일을 내려받는 것을 권장합니다. 계속할까요?")) {
         const me = S.settings.me;
-        S = fresh(); S.settings.me = me; save(); if (cloud.mode === "cloud") push(allRows(), true); toast("초기화했습니다."); render();
+        S = fresh(); S.settings.me = me; vers = {}; mutate((q) => Object.keys(q).forEach((k) => delete q[k])); save(); toast("초기화했습니다."); render();
       }
     }
   });
@@ -514,6 +747,7 @@
     if (k && k !== "q") { ui.filt[ui.screen][k] = e.target.value; render(); }
   });
   document.addEventListener("input", (e) => {
+    if (e.target.closest(".detail,.set")) ui.dirty = true;
     if (e.target.dataset.filt === "q") {
       ui.filt[ui.screen].q = e.target.value;
       const pos = e.target.selectionStart;
@@ -530,12 +764,13 @@
   const h0 = location.hash.slice(1);
   if (NAV.some(([k]) => k === h0)) ui.screen = h0;
   render();
-  pull(true).then(() => render());
-  // 다른 사람이 바꾼 내용을 30초마다 가져옵니다(입력 중일 때는 건너뜀).
-  setInterval(() => {
-    if ((cloud.mode === "cloud" || cloud.mode === "error") && !document.hidden && !isEditing()) pull(false).then((ok) => { if (ok && !isEditing()) render(); else renderSide(); });
-  }, 30000);
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && cloud.mode === "cloud" && !isEditing()) pull(false).then((ok) => { if (ok) render(); });
-  });
+  refresh();
+  // 다른 사람이 바꾼 내용을 30초마다 가져오고, 미전송 내용을 다시 보냅니다(입력 중일 때는 건너뜀).
+  const canRefresh = () => (cloud.mode === "cloud" || cloud.mode === "error") && !document.hidden && !isEditing();
+  setInterval(() => { if (canRefresh()) refresh(); }, 30000);
+  document.addEventListener("visibilitychange", () => { if (canRefresh()) refresh(); });
+  window.addEventListener("online", () => { if (canRefresh()) refresh(); });
+  // 같은 브라우저의 다른 탭에서 보관함이 바뀌면 표시를 맞춥니다.
+  window.addEventListener("storage", (e) => { if (e.key === QUEUE_KEY) { loadQueue(); renderSide(); } });
+  window.addEventListener("beforeunload", (e) => { if (!queueOk && cloud.mode !== "local" && pendingKeys().length) { e.preventDefault(); e.returnValue = ""; } });
 })();

@@ -34,6 +34,30 @@ function validRows(rows) {
   return out;
 }
 
+// 저장 요청의 base: 고치기 전에 본 updated_at. 새 항목이면 null.
+const validBase = (b) => b === null || (typeof b === "string" && !Number.isNaN(Date.parse(b)));
+const keyOf = (kind, id) => "?kind=eq." + kind + "&id=eq." + id;
+const atVersion = (base) => "&updated_at=eq." + encodeURIComponent(base);
+
+// base 와 서버의 버전이 같을 때만 씁니다. 비교와 쓰기가 한 SQL 문이라 동시에 저장해도 한쪽만 성공합니다.
+async function writeRow(row, base) {
+  const keep = "return=representation";
+  let out;
+  if (base === null) {
+    out = await sb(TABLE + "?on_conflict=kind,id&select=updated_at", {
+      method: "POST", headers: { Prefer: "resolution=ignore-duplicates," + keep }, body: JSON.stringify([row]),
+    });
+  } else {
+    // 서버 시계가 어긋나도 버전이 항상 바뀌도록 이전 버전보다 늦은 시각을 씁니다.
+    const updated_at = new Date(Math.max(Date.now(), Date.parse(base) + 1)).toISOString();
+    out = await sb(TABLE + keyOf(row.kind, row.id) + atVersion(base) + "&select=updated_at", {
+      method: "PATCH", headers: { Prefer: keep }, body: JSON.stringify({ data: row.data, updated_at }),
+    });
+  }
+  const ok = !!(out && out.length);
+  return { kind: row.kind, id: row.id, ok, version: ok ? out[0].updated_at : null };
+}
+
 async function readBody(req) {
   if (req.body && typeof req.body === "object") return req.body;
   if (typeof req.body === "string") return JSON.parse(req.body || "{}");
@@ -59,12 +83,20 @@ module.exports = async function handler(req, res) {
       const body = await readBody(req);
       const rows = validRows(body.rows);
       if (!rows) return send(res, 400, { error: "bad_rows" });
-      // replace=true: 백업 불러오기·초기화 — 기존 데이터를 모두 지우고 새로 넣습니다.
+      if (!body.replace && !body.init) {
+        // 버전을 보내지 않는 요청은 업데이트 전 화면입니다. 남의 수정을 덮어쓸 수 있어 받지 않습니다.
+        if (body.rows.some((r) => r.base === undefined)) return send(res, 409, { error: "reload_required" });
+        if (rows.length > 50 || !body.rows.every((r) => validBase(r.base))) return send(res, 400, { error: "bad_rows" });
+        const results = await Promise.all(rows.map((r, i) => writeRow(r, body.rows[i].base)));
+        return send(res, 200, { ok: results.every((r) => r.ok), results });
+      }
+      // init=true: 빈 저장소에 처음 올리기 — 이미 있는 항목은 건드리지 않습니다.
+      // replace=true: 백업 불러오기 — 기존 데이터를 모두 지우고 새로 넣습니다.
       if (body.replace) await sb(TABLE + "?kind=neq.__none__", { method: "DELETE" });
       if (rows.length) {
         await sb(TABLE + "?on_conflict=kind,id", {
           method: "POST",
-          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          headers: { Prefer: "resolution=" + (body.replace ? "merge" : "ignore") + "-duplicates,return=minimal" },
           body: JSON.stringify(rows),
         });
       }
@@ -75,7 +107,14 @@ module.exports = async function handler(req, res) {
       const kind = u.searchParams.get("kind");
       const id = Number(u.searchParams.get("id"));
       if (!KINDS.has(kind) || !Number.isSafeInteger(id)) return send(res, 400, { error: "bad_key" });
-      await sb(TABLE + "?kind=eq." + kind + "&id=eq." + id, { method: "DELETE" });
+      const base = u.searchParams.get("base");
+      if (base === null) return send(res, 409, { error: "reload_required" });
+      if (!validBase(base)) return send(res, 400, { error: "bad_key" });
+      const gone = await sb(TABLE + keyOf(kind, id) + atVersion(base) + "&select=id", { method: "DELETE", headers: { Prefer: "return=representation" } });
+      if (!gone.length) {
+        const left = await sb(TABLE + keyOf(kind, id) + "&select=id"); // 이미 없으면 삭제된 것으로 봅니다.
+        if (left.length) return send(res, 409, { error: "conflict" });
+      }
       return send(res, 200, { ok: true });
     }
     res.setHeader("Allow", "GET, POST, DELETE");
